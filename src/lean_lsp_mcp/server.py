@@ -108,6 +108,12 @@ def _get_build_concurrency_mode() -> str:
     return config.build_concurrency()
 
 
+def _apply_dict_log_config(cfg: Any) -> None:
+    if isinstance(cfg, dict):
+        cfg = {"disable_existing_loggers": False, **cfg}
+    logging.config.dictConfig(cfg)
+
+
 _LOG_FILE_CONFIG = config.log_file_config()
 _LOG_LEVEL = config.log_level()
 if _LOG_FILE_CONFIG:
@@ -117,11 +123,11 @@ if _LOG_FILE_CONFIG:
 
             with open(_LOG_FILE_CONFIG, encoding="utf-8") as f:
                 cfg = yaml.safe_load(f)
-            logging.config.dictConfig(cfg)
+            _apply_dict_log_config(cfg)
         elif _LOG_FILE_CONFIG.endswith(".json"):
             with open(_LOG_FILE_CONFIG, encoding="utf-8") as f:
                 cfg = orjson.loads(f.read())
-            logging.config.dictConfig(cfg)
+            _apply_dict_log_config(cfg)
         else:
             # .ini / fileConfig
             logging.config.fileConfig(_LOG_FILE_CONFIG, disable_existing_loggers=False)
@@ -162,7 +168,22 @@ async def _ensure_shared_loogle(
 
     async with _shared_loogle_lock:
         if _shared_loogle_init_done:
-            return _shared_loogle_manager, _shared_loogle_available
+            manager = _shared_loogle_manager
+            if not _shared_loogle_available or manager is None:
+                return manager, False
+            same_project = (
+                lean_project_path is None
+                or not isinstance(manager.project_path, Path)
+                or manager.project_path == lean_project_path
+            )
+            still_running = bool(getattr(manager, "is_running", True))
+            if same_project and still_running:
+                return manager, True
+            if not same_project:
+                await manager.stop()
+                manager.set_project_path(lean_project_path)
+            _shared_loogle_init_done = False
+            _shared_loogle_available = False
 
         if not config.loogle_local_enabled():
             _shared_loogle_init_done = True
@@ -215,7 +236,15 @@ async def prepare_project_accelerators(context: AppContext) -> None:
     project = context.lean_project_path
     if project is None:
         return
-    if config.loogle_local_enabled() and not context.loogle_local_available:
+    loogle_manager = getattr(context, "loogle_manager", None)
+    loogle_project_changed = (
+        loogle_manager is not None
+        and isinstance(getattr(loogle_manager, "project_path", None), Path)
+        and loogle_manager.project_path != project
+    )
+    if config.loogle_local_enabled() and (
+        not getattr(context, "loogle_local_available", False) or loogle_project_changed
+    ):
         manager, available = await _ensure_shared_loogle(project)
         context.loogle_manager = manager
         context.loogle_local_available = available
@@ -238,6 +267,7 @@ async def prepare_project_accelerators(context: AppContext) -> None:
 
 
 _prewarm_started = False
+_prewarm_task: asyncio.Task[None] | None = None
 
 
 async def _prewarm_project_files(project_path: Path, files: list[str]) -> None:
@@ -271,16 +301,24 @@ async def _prewarm_project_files(project_path: Path, files: list[str]) -> None:
 
 
 def _maybe_start_prewarm(lean_project_path: Path | None) -> None:
-    global _prewarm_started
+    global _prewarm_started, _prewarm_task
     if _prewarm_started or lean_project_path is None:
         return
     files = config.prewarm_files()
     if not files:
         return
     _prewarm_started = True
-    asyncio.get_running_loop().create_task(
+    task = asyncio.get_running_loop().create_task(
         _prewarm_project_files(lean_project_path, files)
     )
+    _prewarm_task = task
+
+    def _clear_task(done: asyncio.Task[None]) -> None:
+        global _prewarm_task
+        if _prewarm_task is done:
+            _prewarm_task = None
+
+    task.add_done_callback(_clear_task)
 
 
 @asynccontextmanager
@@ -325,11 +363,29 @@ async def app_lifespan(server: MCPServer) -> AsyncIterator[AppContext]:
         logger.info("Session ending — cleaning up per-session resources")
 
         # Stdio has one session for the process; HTTP sessions share Loogle.
-        if _active_transport() == "stdio" and _shared_loogle_manager is not None:
-            try:
-                await _shared_loogle_manager.stop()
-            except Exception:
-                logger.exception("Loogle close failed during stdio teardown")
+        if _active_transport() == "stdio":
+            global _prewarm_started, _prewarm_task
+            global \
+                _shared_loogle_manager, \
+                _shared_loogle_available, \
+                _shared_loogle_init_done
+            if _prewarm_task is not None:
+                prewarm_task = _prewarm_task
+                _prewarm_task = None
+                _prewarm_started = False
+                if not prewarm_task.done():
+                    prewarm_task.cancel()
+                await asyncio.gather(prewarm_task, return_exceptions=True)
+            async with _shared_loogle_lock:
+                manager = _shared_loogle_manager
+                _shared_loogle_manager = None
+                _shared_loogle_available = False
+                _shared_loogle_init_done = False
+            if manager is not None:
+                try:
+                    await manager.stop()
+                except Exception:
+                    logger.exception("Loogle close failed during stdio teardown")
 
         # NOTE: Do NOT close context.client here.  The LSP client is a shared
         # singleton managed by client_utils.  Closing it would kill ``lake
