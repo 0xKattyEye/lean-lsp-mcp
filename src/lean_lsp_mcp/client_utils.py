@@ -141,17 +141,36 @@ async def _start_client(project_path: Path) -> AsyncLeanLSPClient:
 
 
 async def _evict_oldest_client() -> None:
-    """Close and remove the oldest shared client to stay within the cap."""
+    """Close and remove the oldest idle shared client to stay within the cap."""
     oldest_key = next(
-        key for key, runtime in _project_runtimes.items() if runtime.client is not None
+        (
+            key
+            for key, runtime in _project_runtimes.items()
+            if runtime.client is not None and not runtime.build_in_progress
+        ),
+        None,
     )
-    runtime = _project_runtimes.pop(oldest_key)
+    if oldest_key is None:
+        raise LeanToolError(
+            "Maximum number of shared Lean clients reached while all projects "
+            "have builds in progress."
+        )
+    runtime = _project_runtimes[oldest_key]
     old = runtime.client
     assert old is not None
+    runtime.client = None
+    runtime.scratch_pool = None
+    runtime.serial_pool = None
     try:
         await old.close()
+    except asyncio.CancelledError:
+        if runtime.client is None:
+            attach_shared_client(oldest_key, old)
+        raise
     except Exception:
         logger.exception("Evicted shared client close failed for %s", oldest_key)
+    finally:
+        _discard_empty_runtime(oldest_key)
 
 
 async def _get_or_create_shared_client(
@@ -386,7 +405,11 @@ def _cache_project_path(
 
 
 def _cached_project_path(
-    ctx: ToolContext | None, directory: str, resolved_input: Path
+    ctx: ToolContext | None,
+    directory: str,
+    resolved_input: Path,
+    *,
+    start_dir: Path | None = None,
 ) -> Path | None:
     if ctx is None:
         return None
@@ -395,13 +418,21 @@ def _cached_project_path(
     cached_root = project_cache.get(directory)
     if not cached_root:
         return None
+    cached_path = Path(cached_root).resolve(strict=False)
+    if start_dir is not None and _encloses_nearer_project(start_dir, cached_path):
+        dir_path = Path(directory).resolve(strict=False)
+        if dir_path != cached_path and (
+            dir_path == start_dir or valid_lean_project_path(dir_path)
+        ):
+            project_cache[directory] = ""
+        return None
     try:
-        policy = build_lean_path_policy(Path(cached_root))
+        policy = build_lean_path_policy(cached_path)
     except ValueError:
         project_cache[directory] = ""
         return None
     if policy.contains(resolved_input):
-        return Path(cached_root)
+        return cached_path
     project_cache[directory] = ""
     return None
 
@@ -481,7 +512,9 @@ def infer_project_path(file_path: str, ctx: ToolContext | None = None) -> Path |
         current_dir_str = str(current_dir)
         cache_dirs.append(current_dir_str)
 
-        if cached_root := _cached_project_path(ctx, current_dir_str, resolved_input):
+        if cached_root := _cached_project_path(
+            ctx, current_dir_str, resolved_input, start_dir=start_dir
+        ):
             return _cache_project_path(ctx, cached_root, cache_dirs)
 
         if valid_lean_project_path(current_dir):
