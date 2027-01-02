@@ -86,9 +86,15 @@ def check_lsp_response(
     """
     if response is None and not allow_none:
         raise LeanToolError(f"LSP timeout during {operation}")
-    if isinstance(response, dict) and "error" in response:
-        msg = response["error"].get("message", "unknown error")
-        raise LeanToolError(f"LSP error during {operation}: {msg}")
+    if isinstance(response, dict):
+        error = response.get("error")
+        if error is not None:
+            if isinstance(error, dict):
+                raw_msg = error.get("message")
+                msg = str(raw_msg) if raw_msg is not None else "unknown error"
+            else:
+                msg = str(error) or "unknown error"
+            raise LeanToolError(f"LSP error during {operation}: {msg}")
     return response
 
 
@@ -104,46 +110,75 @@ class OutputCapture:
     def __enter__(self):
         from lean_lsp_mcp.client_utils import _active_transport
 
-        self.temp_file = tempfile.NamedTemporaryFile(
-            mode="w+", delete=False, encoding="utf-8"
-        )
-        temp_fd = self.temp_file.fileno()
+        try:
+            self.temp_file = tempfile.NamedTemporaryFile(
+                mode="w+", delete=False, encoding="utf-8"
+            )
+            temp_fd = self.temp_file.fileno()
 
-        if _active_transport() != "stdio":
-            self.original_stdout_fd = os.dup(sys.stdout.fileno())
-            os.dup2(temp_fd, sys.stdout.fileno())
+            for stream in (sys.stdout, sys.stderr):
+                try:
+                    stream.flush()
+                except Exception:
+                    pass
 
-        self.original_stderr_fd = os.dup(sys.stderr.fileno())
-        os.dup2(temp_fd, sys.stderr.fileno())
-        return self
+            if _active_transport() != "stdio":
+                self.original_stdout_fd = os.dup(sys.stdout.fileno())
+                os.dup2(temp_fd, sys.stdout.fileno())
+
+            self.original_stderr_fd = os.dup(sys.stderr.fileno())
+            os.dup2(temp_fd, sys.stderr.fileno())
+            return self
+        except BaseException:
+            self.__exit__(None, None, None)
+            raise
 
     def __exit__(self, exc_type, exc_val, exc_tb):
-        # Restore file descriptors — each is independent so if stdout fails,
-        # we still try to restore stderr.
-        try:
-            if self.original_stdout_fd is not None:
-                os.dup2(self.original_stdout_fd, sys.stdout.fileno())
-                os.close(self.original_stdout_fd)
-        except OSError:
-            pass
-        try:
-            if self.original_stderr_fd is not None:
-                os.dup2(self.original_stderr_fd, sys.stderr.fileno())
-                os.close(self.original_stderr_fd)
-        except OSError:
-            pass
-
-        # Read captured output and clean up temp file.
-        if self.temp_file is not None:
+        # Flush buffered text streams before restoring descriptors so buffered
+        # writes land in the capture file instead of leaking onto the real wire.
+        for stream in (sys.stdout, sys.stderr):
             try:
-                self.temp_file.flush()
-                self.temp_file.seek(0)
-                self.captured_output = self.temp_file.read()
+                stream.flush()
             except Exception:
                 pass
-            temp_name = self.temp_file.name
+
+        # Restore file descriptors — each is independent so if stdout fails,
+        # we still try to restore stderr, and saved fds are always closed.
+        stdout_fd, self.original_stdout_fd = self.original_stdout_fd, None
+        if stdout_fd is not None:
             try:
-                self.temp_file.close()
+                os.dup2(stdout_fd, sys.stdout.fileno())
+            except OSError:
+                pass
+            finally:
+                try:
+                    os.close(stdout_fd)
+                except OSError:
+                    pass
+        stderr_fd, self.original_stderr_fd = self.original_stderr_fd, None
+        if stderr_fd is not None:
+            try:
+                os.dup2(stderr_fd, sys.stderr.fileno())
+            except OSError:
+                pass
+            finally:
+                try:
+                    os.close(stderr_fd)
+                except OSError:
+                    pass
+
+        # Read captured output and clean up temp file.
+        temp_file, self.temp_file = self.temp_file, None
+        if temp_file is not None:
+            try:
+                temp_file.flush()
+                temp_file.seek(0)
+                self.captured_output = temp_file.read()
+            except Exception:
+                pass
+            temp_name = temp_file.name
+            try:
+                temp_file.close()
                 os.unlink(temp_name)
             except OSError:
                 pass
@@ -184,20 +219,32 @@ def format_diagnostics(diagnostics: list[dict], select_line: int = -1) -> list[s
 
     # Format more compact
     for diag in diagnostics:
-        r = diag.get("fullRange", diag.get("range", None))
-        if r is None:
-            r_text = "No range"
-        else:
-            r_text = f"l{r['start']['line'] + 1}c{r['start']['character'] + 1}-l{r['end']['line'] + 1}c{r['end']['character'] + 1}"
+        r = diag.get("fullRange") or diag.get("range")
+        r_text = "No range"
+        if isinstance(r, dict):
+            start = r.get("start")
+            end = r.get("end")
+            if (
+                isinstance(start, dict)
+                and isinstance(end, dict)
+                and "line" in start
+                and "character" in start
+                and "line" in end
+                and "character" in end
+            ):
+                r_text = (
+                    f"l{start['line'] + 1}c{start['character'] + 1}"
+                    f"-l{end['line'] + 1}c{end['character'] + 1}"
+                )
         msgs.append(f"{r_text}, severity: {diag['severity']}\n{diag['message']}")
     return msgs
 
 
 def extract_goals_list(goal_response: dict | None) -> list[str]:
     """Extract goals list from LSP response, returning empty list if no goals."""
-    if goal_response is None:
+    if not goal_response:
         return []
-    return goal_response.get("goals", [])
+    return goal_response.get("goals") or []
 
 
 def _utf16_index_to_py_index(text: str, utf16_index: int) -> int | None:
@@ -426,8 +473,12 @@ async def get_declaration_range(
         if not matching_symbol:
             return None
 
-        # Extract range - LSP returns 0-indexed, convert to 1-indexed
-        range_info = matching_symbol.get("range")
+        # Extract range - LSP returns 0-indexed, convert to 1-indexed.
+        # Support both DocumentSymbol (`range`) and flat SymbolInformation (`location.range`).
+        location = matching_symbol.get("location")
+        range_info = matching_symbol.get("range") or (
+            location.get("range") if isinstance(location, dict) else None
+        )
         if not range_info:
             return None
 
