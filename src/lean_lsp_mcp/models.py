@@ -1,39 +1,21 @@
 """Pydantic models for MCP tool structured outputs."""
 
 from enum import Enum
-from typing import Any, ClassVar, Literal
+from typing import Any, Literal
 
-from pydantic import BaseModel, Field, SerializerFunctionWrapHandler, model_serializer
+from pydantic import BaseModel, Field
+
+
+def _omit_if_none(value: Any) -> bool:
+    return value is None
+
+
+def _omit_if_empty(value: Any) -> bool:
+    return value is None or value == "" or value == []
 
 
 class ToolOutputModel(BaseModel):
     """Output model that leaves unavailable optional fields off the wire."""
-
-    _omit_empty_fields: ClassVar[frozenset[str]] = frozenset()
-    _omit_none_fields: ClassVar[frozenset[str]] = frozenset()
-
-    @model_serializer(mode="wrap")
-    def _omit_empty_optional_fields(
-        self, handler: SerializerFunctionWrapHandler
-    ) -> Any:
-        data = handler(self)
-        if not isinstance(data, dict):
-            return data
-
-        for name in type(self)._omit_none_fields:
-            if getattr(self, name) is None:
-                field = type(self).model_fields[name]
-                key = field.serialization_alias or field.alias or name
-                data.pop(key, None)
-
-        for name in type(self)._omit_empty_fields:
-            value = getattr(self, name)
-            if value is not None and value != "" and value != []:
-                continue
-            field = type(self).model_fields[name]
-            key = field.serialization_alias or field.alias or name
-            data.pop(key, None)
-        return data
 
 
 class DiagnosticSeverity(str, Enum):
@@ -104,8 +86,6 @@ class DiagnosticCategory(str, Enum):
 
 
 class DiagnosticMessage(ToolOutputModel):
-    _omit_empty_fields = frozenset({"lean_tags", "hint"})
-
     severity: str = Field(description="error, warning, info, or hint")
     message: str = Field(description="Diagnostic message text")
     line: int = Field(description="Line (1-indexed)")
@@ -117,6 +97,7 @@ class DiagnosticMessage(ToolOutputModel):
             "'goalsAccomplished' (proof finished). Machine-readable proof "
             "status - prefer over string-matching the message."
         ),
+        exclude_if=_omit_if_empty,
     )
     category: DiagnosticCategory = Field(
         DiagnosticCategory.diagnostic,
@@ -130,6 +111,7 @@ class DiagnosticMessage(ToolOutputModel):
     hint: str | None = Field(
         None,
         description="Guidance for a recognised failure mode, when one applies",
+        exclude_if=_omit_if_empty,
     )
 
 
@@ -151,17 +133,21 @@ GoalOutput = str | StructuredGoal
 
 
 class GoalState(ToolOutputModel):
-    _omit_none_fields = frozenset({"goals", "goals_before", "goals_after", "status"})
-
     line_context: str = Field(description="Source line where goals were queried")
     goals: list[GoalOutput] | None = Field(
-        None, description="Goal list at specified column position"
+        None,
+        description="Goal list at specified column position",
+        exclude_if=_omit_if_none,
     )
     goals_before: list[GoalOutput] | None = Field(
-        None, description="Goals at line start (when column omitted)"
+        None,
+        description="Goals at line start (when column omitted)",
+        exclude_if=_omit_if_none,
     )
     goals_after: list[GoalOutput] | None = Field(
-        None, description="Goals at line end (when column omitted)"
+        None,
+        description="Goals at line end (when column omitted)",
+        exclude_if=_omit_if_none,
     )
     status: str | None = Field(
         None,
@@ -170,17 +156,20 @@ class GoalState(ToolOutputModel):
             "proof finished here), 'no_goal_at_position' (position carries no "
             "proof state), or 'still_elaborating' (timeout_s hit - poll again)"
         ),
+        exclude_if=_omit_if_none,
     )
 
 
 class CompletionItem(ToolOutputModel):
-    _omit_empty_fields = frozenset({"kind", "detail"})
-
     label: str = Field(description="Completion text to insert")
     kind: str | None = Field(
-        None, description="Completion kind (function, variable, etc.)"
+        None,
+        description="Completion kind (function, variable, etc.)",
+        exclude_if=_omit_if_empty,
     )
-    detail: str | None = Field(None, description="Additional detail")
+    detail: str | None = Field(
+        None, description="Additional detail", exclude_if=_omit_if_empty
+    )
 
 
 class HoverInfo(ToolOutputModel):
@@ -199,33 +188,35 @@ class TermGoalState(ToolOutputModel):
 
 
 class OutlineEntry(ToolOutputModel):
-    _omit_empty_fields = frozenset({"type_signature", "children"})
-
     name: str = Field(description="Declaration name")
     kind: str = Field(description="Declaration kind (Thm, Def, Class, Struct, Ns, Ex)")
     start_line: int = Field(description="Start line (1-indexed)")
     end_line: int = Field(description="End line (1-indexed)")
-    type_signature: str | None = Field(None, description="Type signature if available")
+    type_signature: str | None = Field(
+        None,
+        description="Type signature if available",
+        exclude_if=_omit_if_empty,
+    )
     children: list["OutlineEntry"] = Field(
-        default_factory=list, description="Nested declarations"
+        default_factory=list,
+        description="Nested declarations",
+        exclude_if=_omit_if_empty,
     )
 
 
 class FileOutline(ToolOutputModel):
-    _omit_none_fields = frozenset({"total_declarations"})
-
     imports: list[str] = Field(default_factory=list, description="Import statements")
     declarations: list[OutlineEntry] = Field(
         default_factory=list, description="Top-level declarations"
     )
     total_declarations: int | None = Field(
-        None, description="Total count (set when truncated)"
+        None,
+        description="Total count (set when truncated)",
+        exclude_if=_omit_if_none,
     )
 
 
 class AttemptResult(ToolOutputModel):
-    _omit_none_fields = frozenset({"proof_status"})
-
     snippet: str = Field(description="Code snippet that was tried")
     goals: list[str] = Field(
         default_factory=list, description="Goal list after applying snippet"
@@ -240,6 +231,7 @@ class AttemptResult(ToolOutputModel):
     proof_status: str | None = Field(
         None,
         description="REPL proof status when available (e.g. 'Completed', 'Incomplete: contains sorry')",
+        exclude_if=_omit_if_none,
     )
 
 
@@ -261,17 +253,19 @@ class RunResult(ToolOutputModel):
 
 
 class DeclarationInfo(ToolOutputModel):
-    _omit_none_fields = frozenset({"start_line", "end_line", "total_lines"})
-
     file_path: str = Field(description="Path to declaration file")
     content: str = Field(
         description="Declaration source (sliced unless full_file=True)"
     )
     start_line: int | None = Field(
-        None, description="First line of the returned slice (1-indexed)"
+        None,
+        description="First line of the returned slice (1-indexed)",
+        exclude_if=_omit_if_none,
     )
     end_line: int | None = Field(
-        None, description="Last line of the returned slice (1-indexed)"
+        None,
+        description="Last line of the returned slice (1-indexed)",
+        exclude_if=_omit_if_none,
     )
     declaration_start_line: int | None = Field(
         None, description="Declaration start line (1-indexed)"
@@ -287,7 +281,9 @@ class DeclarationInfo(ToolOutputModel):
         ),
     )
     total_lines: int | None = Field(
-        None, description="Total lines in the declaration file"
+        None,
+        description="Total lines in the declaration file",
+        exclude_if=_omit_if_none,
     )
 
 
@@ -298,9 +294,6 @@ class DeclarationInfo(ToolOutputModel):
 
 class DiagnosticsResult(ToolOutputModel):
     """Wrapper for diagnostic messages list with build status."""
-
-    _omit_none_fields = frozenset({"still_elaborating_lines"})
-    _omit_empty_fields = frozenset({"failed_dependencies"})
 
     partial: bool = Field(
         False,
@@ -313,6 +306,7 @@ class DiagnosticsResult(ToolOutputModel):
     still_elaborating_lines: list[list[int]] | None = Field(
         None,
         description="Line ranges [start, end] (1-indexed) still being elaborated",
+        exclude_if=_omit_if_none,
     )
 
     success: bool = Field(
@@ -328,6 +322,7 @@ class DiagnosticsResult(ToolOutputModel):
     failed_dependencies: list[str] = Field(
         default_factory=list,
         description="File paths of dependencies that failed to build",
+        exclude_if=_omit_if_empty,
     )
 
 
@@ -442,13 +437,13 @@ class ReferenceLocation(ToolOutputModel):
 class ReferencesResult(ToolOutputModel):
     """Wrapper for find references results."""
 
-    _omit_none_fields = frozenset({"total"})
-
     items: list[ReferenceLocation] = Field(
         default_factory=list, description="List of reference locations"
     )
     total: int | None = Field(
-        None, description="Total matches (> len(items) when truncated by max_results)"
+        None,
+        description="Total matches (> len(items) when truncated by max_results)",
+        exclude_if=_omit_if_none,
     )
 
 
@@ -544,8 +539,6 @@ class HypothesisStatus(str, Enum):
 
 
 class HypothesisVerdict(ToolOutputModel):
-    _omit_empty_fields = frozenset({"detail"})
-
     binder: str = Field(description="Lean source of the binder, e.g. '(h : P)'")
     status: HypothesisStatus = Field(
         description=(
@@ -565,6 +558,7 @@ class HypothesisVerdict(ToolOutputModel):
     detail: str = Field(
         default="",
         description="Free-text status detail (e.g. timeout reason)",
+        exclude_if=_omit_if_empty,
     )
 
 
