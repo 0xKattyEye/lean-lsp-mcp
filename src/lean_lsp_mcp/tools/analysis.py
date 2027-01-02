@@ -98,14 +98,22 @@ async def run_code(
 
     await startup_client(ctx)
     pool = get_serial_scratch_pool(ctx)
-    trial = await pool.run_text(code if code.endswith("\n") else code + "\n")
+    from leanclient.aio import LeanClientError, LeanRequestTimeout
+
+    try:
+        trial = await pool.run_text(code if code.endswith("\n") else code + "\n")
+    except LeanRequestTimeout:
+        return RunResult(success=False, timed_out=True, diagnostics=[])
+    except LeanClientError as exc:
+        raise server.LeanToolError(f"Failed to run Lean code: {exc}") from exc
 
     diagnostics = server._to_diagnostic_messages(trial.diagnostics.items)
     has_errors = any(d.severity == "error" for d in diagnostics)
+    timed_out = bool(trial.diagnostics.partial)
 
     return RunResult(
-        success=not has_errors and not trial.diagnostics.fatal_error,
-        timed_out=False,
+        success=not has_errors and not trial.diagnostics.fatal_error and not timed_out,
+        timed_out=timed_out,
         diagnostics=diagnostics,
     )
 
@@ -155,7 +163,7 @@ async def verify_theorem(
     snippet_line = text.count("\n") - 1
 
     pool = get_serial_scratch_pool(ctx)
-    from leanclient.aio import LeanRequestTimeout
+    from leanclient.aio import LeanClientError, LeanRequestTimeout
 
     try:
         trial = await pool.run_text(text)
@@ -163,12 +171,24 @@ async def verify_theorem(
         raise server.LeanToolError(
             f"Axiom check timed out before `#print axioms` produced output: {exc}"
         ) from exc
+    except LeanClientError as exc:
+        raise server.LeanToolError(f"Axiom check failed: {exc}") from exc
+
+    if trial.diagnostics.fatal_error:
+        raise server.LeanToolError(
+            "Axiom check encountered a fatal elaboration error — result is inconclusive."
+        )
+    if trial.diagnostics.partial:
+        raise server.LeanToolError(
+            "Axiom check did not finish before timeout — result is inconclusive."
+        )
+
+    def _diag_start_line(diag: dict) -> int:
+        r = diag.get("range") or diag.get("fullRange") or {}
+        return int(r.get("start", {}).get("line", -1))
 
     appended_diags = [
-        d
-        for d in trial.diagnostics.items
-        if (d.get("fullRange") or d.get("range") or {}).get("start", {}).get("line", -1)
-        >= snippet_line
+        d for d in trial.diagnostics.items if _diag_start_line(d) >= snippet_line
     ]
 
     if err := check_axiom_errors(appended_diags):
@@ -281,12 +301,6 @@ async def minimal_hypotheses(
         )
 
     def _error_key(diag: dict) -> tuple[int, int, str]:
-        """Stable identifier for a single LSP diagnostic — used to filter the
-        set of *new* errors against the pre-modification baseline. Line and
-        column may shift slightly if a multi-line binder is removed, but most
-        binders are single-line so (line, column, message[:120]) is stable
-        in practice.
-        """
         r = diag.get("fullRange", diag.get("range")) or {}
         start = r.get("start", {})
         return (
@@ -295,18 +309,73 @@ async def minimal_hypotheses(
             str(diag.get("message", ""))[:120],
         )
 
+    def _baseline_keys_for_edit(
+        baseline_errors: list[dict], edit_start: int, edit_end: int
+    ) -> set[tuple[int, int, str]]:
+        """Shift baseline error coordinates to match deleting ``[edit_start, edit_end)``."""
+        edit_start_line = original_content.count("\n", 0, edit_start)
+        edit_start_col = edit_start - (original_content.rfind("\n", 0, edit_start) + 1)
+        removed_lines = original_content.count("\n", edit_start, edit_end)
+        last_nl = original_content.rfind("\n", edit_start, edit_end)
+        edit_end_line = edit_start_line + removed_lines
+        edit_end_col = (
+            (edit_end - last_nl - 1)
+            if last_nl != -1
+            else (edit_start_col + (edit_end - edit_start))
+        )
+
+        keys: set[tuple[int, int, str]] = set()
+        for diag in baseline_errors:
+            line, col, msg = _error_key(diag)
+            if line < edit_start_line or (
+                line == edit_start_line and col < edit_start_col
+            ):
+                keys.add((line, col, msg))
+            elif line > edit_end_line:
+                keys.add((line - removed_lines, col, msg))
+            elif line == edit_start_line == edit_end_line:
+                if col >= edit_end_col:
+                    keys.add((line, col - (edit_end_col - edit_start_col), msg))
+            elif line == edit_end_line and col >= edit_end_col:
+                keys.add(
+                    (
+                        edit_start_line,
+                        edit_start_col + (col - edit_end_col),
+                        msg,
+                    )
+                )
+        return keys
+
     pool = get_scratch_pool(ctx)
     baseline_source = disable_auto_implicit_for_theorem(original_content, bare_name)
-    baseline = await pool.run_text(baseline_source, timeout=inactivity_timeout)
-    baseline_keys = {
-        _error_key(d) for d in baseline.diagnostics.items if d.get("severity") == 1
-    }
 
     from leanclient.aio import LeanClientError, LeanRequestTimeout
+
+    try:
+        baseline = await pool.run_text(baseline_source, timeout=inactivity_timeout)
+    except LeanRequestTimeout as exc:
+        raise server.LeanToolError(
+            f"Baseline elaboration timed out after {inactivity_timeout}s: {exc}"
+        ) from exc
+    except LeanClientError as exc:
+        raise server.LeanToolError(f"Baseline elaboration failed: {exc}") from exc
+
+    if baseline.diagnostics.fatal_error:
+        raise server.LeanToolError(
+            "Baseline elaboration encountered a fatal error; cannot evaluate minimal hypotheses."
+        )
+    if baseline.diagnostics.partial:
+        raise server.LeanToolError(
+            "Baseline elaboration did not finish before timeout; cannot evaluate minimal hypotheses."
+        )
+
+    baseline_errors = [d for d in baseline.diagnostics.items if d.get("severity") == 1]
 
     async def probe(binder: str, start: int, end: int) -> HypothesisVerdict:
         modified = drop_binder(original_content, start, end)
         modified = disable_auto_implicit_for_theorem(modified, bare_name)
+        cut = start - 1 if start > 0 and original_content[start - 1] == " " else start
+        expected_baseline = _baseline_keys_for_edit(baseline_errors, cut, end)
         try:
             trial = await pool.run_text(modified, timeout=inactivity_timeout)
         except LeanRequestTimeout:
@@ -322,10 +391,23 @@ async def minimal_hypotheses(
                 detail=str(exc)[:200],
             )
 
+        if trial.diagnostics.partial:
+            return HypothesisVerdict(
+                binder=binder.strip(),
+                status=HypothesisStatus.error,
+                detail=f"elaboration did not finish within {inactivity_timeout}s",
+            )
+        if trial.diagnostics.fatal_error:
+            return HypothesisVerdict(
+                binder=binder.strip(),
+                status=HypothesisStatus.error,
+                detail="fatal elaboration error during hypothesis probe",
+            )
+
         new_errors = [
             d
             for d in trial.diagnostics.items
-            if d.get("severity") == 1 and _error_key(d) not in baseline_keys
+            if d.get("severity") == 1 and _error_key(d) not in expected_baseline
         ]
         if new_errors:
             return HypothesisVerdict(
