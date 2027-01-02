@@ -23,26 +23,55 @@ class _NonblockingStdin(anyio.AsyncFile[str]):
     def __init__(self, stream: TextIO) -> None:
         super().__init__(stream)
         self._pending = bytearray()
+        self._offset = 0
+        self._needs_checkpoint = False
 
     async def readline(self) -> str:
         fd = self.wrapped.fileno()
-        search_from = 0
+        if self._needs_checkpoint:
+            try:
+                await checkpoint()
+            except BaseException as exc:
+                if isinstance(exc, anyio.get_cancelled_exc_class()):
+                    self._needs_checkpoint = True
+                raise
+            self._needs_checkpoint = False
+
+        search_from = self._offset
         while True:
-            await checkpoint()
             newline = self._pending.find(b"\n", search_from)
             if newline >= 0:
-                line = self._pending[: newline + 1]
-                del self._pending[: newline + 1]
-                return line.decode("utf-8", errors="replace")
+                line = self._pending[self._offset : newline + 1].decode(
+                    "utf-8", errors="replace"
+                )
+                self._offset = newline + 1
+                if self._offset == len(self._pending):
+                    self._pending.clear()
+                    self._offset = 0
+                elif self._offset >= 65536 and self._offset * 2 >= len(self._pending):
+                    del self._pending[: self._offset]
+                    self._offset = 0
+                return line
+
             search_from = len(self._pending)
+            cancelled_exc = anyio.get_cancelled_exc_class()
             try:
+                await checkpoint()
                 chunk = os.read(fd, 65536)
             except BlockingIOError:
-                await anyio.wait_readable(fd)
+                try:
+                    await anyio.wait_readable(fd)
+                except cancelled_exc:
+                    self._needs_checkpoint = True
+                    raise
                 continue
+            except cancelled_exc:
+                self._needs_checkpoint = True
+                raise
             if not chunk:
-                tail = self._pending.decode("utf-8", errors="replace")
+                tail = self._pending[self._offset :].decode("utf-8", errors="replace")
                 self._pending.clear()
+                self._offset = 0
                 return tail
             self._pending.extend(chunk)
 
