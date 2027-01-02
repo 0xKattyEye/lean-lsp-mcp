@@ -148,3 +148,99 @@ def test_native_decide_substring_does_not_classify_custom_axiom() -> None:
 
     axiom = "Project.native_decide_custom_axiom"
     assert classify_axioms([axiom]) == ("custom", [axiom])
+
+
+def test_parse_axioms_ignores_empty_brackets_and_deduplicates() -> None:
+    from lean_lsp_mcp.verify import classify_axioms
+
+    diags = [
+        {"severity": 3, "message": "'empty' depends on axioms: []"},
+        {"severity": 3, "message": "'x' depends on axioms: [propext, ]"},
+        {"severity": 3, "message": "'x' depends on axioms: [propext]"},
+    ]
+    axioms = parse_axioms(diags)
+    assert axioms == ["propext"]
+    assert classify_axioms(axioms) == ("standard", [])
+
+
+class TestScanWarningsSoundnessAndLexing:
+    def test_ignores_comments_strings_char_literals_and_escaped_idents(
+        self, tmp_path: Path
+    ) -> None:
+        f = tmp_path / "clean_comments.lean"
+        f.write_text(
+            "-- Avoid unsafe and opaque definitions here\n"
+            "/- Nested /- @[implemented_by foo] -/ set_option debug.skipKernelTC -/\n"
+            'def doc : String := "never use lcProof or unsafe casts"\n'
+            'def rawDoc : String := r#"public import Lean.Elab"#\n'
+            "def quote : Char := '\"'\n"
+            'def marker : String := "text /- inside string"\n'
+            "theorem safe_after_quote : True := trivial\n"
+            "unsafe def must_still_be_caught : Nat := 1\n"
+            "/- trailing block comment -/\n",
+            encoding="utf-8",
+        )
+        warnings = scan_warnings(f)
+        assert warnings == [{"line": 8, "pattern": "unsafe"}]
+
+    def test_ignores_quoted_identifier_named_unsafe(self, tmp_path: Path) -> None:
+        f = tmp_path / "quoted_ident.lean"
+        f.write_text(
+            "def «unsafe» : Nat := 1\ntheorem ok : True := trivial\n",
+            encoding="utf-8",
+        )
+        assert scan_warnings(f) == []
+
+    @pytest.mark.parametrize(
+        "source, expected_substr",
+        [
+            ("public import Lean.Elab\n", "Lean.Elab"),
+            ("meta import Lean.Elab\n", "Lean.Elab"),
+            ("private import Lean.Meta\n", "Lean.Meta"),
+            ("import all Lean.Elab\n", "Lean.Elab"),
+            ("attribute [implemented_by myCheat] def f := 1\n", "implemented_by"),
+            ("@[ implemented_by myCheat ] def f := 1\n", "implemented_by"),
+            ("@[simp, local implemented_by myCheat] def f := 1\n", "implemented_by"),
+            ('attribute [extern "c_fn"] def f := 1\n', "extern"),
+            ("@[ scoped extern 4 myCheat ] def f := 1\n", "extern"),
+            ("attribute [csimp] theorem t : True := trivial\n", "csimp"),
+            ("@[simp,\n  implemented_by myCheat]\ndef f := 1\n", "implemented_by"),
+            ("set_option /- comment -/ debug.skipKernelTC true\n", "debug."),
+            ("set_option\n  debug.skipKernelTC true\n", "debug."),
+            ("theorem bad : False := lcProof\n", "lcProof"),
+            ("theorem bad : False := Lean.lcProof\n", "lcProof"),
+            ("local\n  instance : Inhabited Nat := ⟨0⟩\n", "local instance"),
+        ],
+    )
+    def test_catches_soundness_evasion_variants(
+        self, tmp_path: Path, source: str, expected_substr: str
+    ) -> None:
+        f = tmp_path / "evasion.lean"
+        f.write_text(source, encoding="utf-8")
+        patterns = [w["pattern"] for w in scan_warnings(f)]
+        assert any(expected_substr in p for p in patterns), (
+            f"Expected {expected_substr!r} in {patterns!r} for {source!r}"
+        )
+
+    def test_reports_multiple_hazards_on_same_line(self, tmp_path: Path) -> None:
+        f = tmp_path / "multi.lean"
+        f.write_text(
+            "@[implemented_by cheat] unsafe def foo : Nat := 1\n",
+            encoding="utf-8",
+        )
+        warnings = scan_warnings(f)
+        patterns = [w["pattern"] for w in warnings]
+        assert warnings[0]["line"] == 1
+        assert "unsafe" in patterns
+        assert "implemented_by" in patterns
+
+    def test_works_without_ripgrep(self, tmp_path: Path, monkeypatch) -> None:
+        import subprocess
+
+        def _forbid_subprocess(*_args, **_kwargs):
+            raise AssertionError("scan_warnings should not depend on rg subprocess")
+
+        monkeypatch.setattr(subprocess, "run", _forbid_subprocess)
+        f = tmp_path / "no_rg.lean"
+        f.write_text("unsafe def foo : Nat := 1\n", encoding="utf-8")
+        assert scan_warnings(f) == [{"line": 1, "pattern": "unsafe"}]
