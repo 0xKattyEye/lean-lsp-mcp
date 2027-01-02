@@ -5,6 +5,7 @@ from __future__ import annotations
 from collections.abc import Iterable, Mapping, Sequence
 from dataclasses import dataclass, field
 from functools import lru_cache
+import heapq
 import platform
 import re
 import shutil
@@ -128,6 +129,7 @@ def _read_ripgrep_matches(
 
     matches: list[dict[str, str]] = []
     locations: list[tuple[Path, int]] = []
+    path_cache: dict[str, tuple[Path, str] | None] = {}
     for line in stdout:
         if not line or (event := _json_loads(line)).get("type") != "match":
             continue
@@ -137,14 +139,24 @@ def _read_ripgrep_matches(
         if declaration is None:
             continue
 
-        file_path = Path(data["path"]["text"])
-        abs_path = (
-            file_path if file_path.is_absolute() else (root / file_path).resolve()
-        )
-        try:
-            display_path = policy.display_path(abs_path)
-        except ValueError:
-            continue
+        raw_path = data["path"]["text"]
+        if raw_path in path_cache:
+            resolved = path_cache[raw_path]
+            if resolved is None:
+                continue
+            abs_path, display_path = resolved
+        else:
+            file_path = Path(raw_path)
+            abs_path = (
+                file_path if file_path.is_absolute() else (root / file_path).resolve()
+            )
+            try:
+                display_path = policy.display_path(abs_path)
+            except ValueError:
+                path_cache[raw_path] = None
+                continue
+            resolved = (abs_path, display_path)
+            path_cache[raw_path] = resolved
 
         matches.append(
             {
@@ -207,38 +219,42 @@ def _qualify_and_rank_matches(
     query: str,
     limit: int,
 ) -> list[dict[str, str]]:
+    if not matches or limit <= 0:
+        return []
+
     file_lines: dict[Path, set[int]] = {}
     for abs_path, line_num in locations:
         file_lines.setdefault(abs_path, set()).add(line_num)
     namespaces = {
         path: _resolve_namespaces(path, lines) for path, lines in file_lines.items()
     }
+
+    normalized_query = query.casefold()
+    is_qualified = "." in normalized_query
+    deduped: list[dict[str, str]] = []
+    seen: set[tuple[str, str, str]] = set()
     for match, (abs_path, line_num) in zip(matches, locations):
         prefix = namespaces.get(abs_path, {}).get(line_num, "")
         if prefix:
             match["name"] = f"{prefix}.{match['name']}"
-
-    normalized_query = query.casefold()
-    if "." in normalized_query:
-        # The ripgrep pass searched the bare final component, so it is wider
-        # than a qualified query asked for. Now that every name carries its
-        # namespace, keep only those the query actually names: `A.B.foo` must
-        # not admit `C.D.foo`, while the partially qualified `B.foo` still does.
-        matches = [
-            match for match in matches if normalized_query in match["name"].casefold()
-        ]
-    matches.sort(key=lambda match: _local_search_sort_key(match, normalized_query))
-
-    deduped: list[dict[str, str]] = []
-    seen: set[tuple[str, str, str]] = set()
-    for match in matches:
-        key = (match["name"], match["kind"], match["file"])
-        if key not in seen:
-            seen.add(key)
+        if is_qualified and normalized_query not in match["name"].casefold():
+            # The ripgrep pass searched the bare final component, so it is wider
+            # than a qualified query asked for. Now that every name carries its
+            # namespace, keep only those the query actually names: `A.B.foo` must
+            # not admit `C.D.foo`, while the partially qualified `B.foo` still does.
+            continue
+        dedup_key = (match["name"], match["kind"], match["file"])
+        if dedup_key not in seen:
+            seen.add(dedup_key)
             deduped.append(match)
-        if len(deduped) >= limit:
-            break
-    return deduped
+
+    def sort_key(match: dict[str, str]) -> tuple[int, int, int, str, str]:
+        return _local_search_sort_key(match, normalized_query)
+
+    if limit * 4 < len(deduped):
+        return heapq.nsmallest(limit, deduped, key=sort_key)
+    deduped.sort(key=sort_key)
+    return deduped[:limit]
 
 
 def check_ripgrep_status() -> tuple[bool, str]:
@@ -311,30 +327,122 @@ def _local_search_sort_key(
     return (relevance_rank, package_penalty, len(basename), basename, name)
 
 
+_NS_OPEN_RE = re.compile(r"^namespace\s+((?:[\w.']|«[^»]*»)+)")
+_SECTION_OR_MUTUAL_RE = re.compile(
+    r"^(?:(?:" + "|".join(_DECL_MODIFIERS) + r")\s+)*(?:section|mutual)\b"
+)
+_END_RE = re.compile(r"^end\b")
+
+
+def _scan_lean_line_state(
+    raw: str, block_depth: int, in_string: bool
+) -> tuple[str, int, bool]:
+    """Return leading code before comments/strings and updated lexical state."""
+    n = len(raw)
+    i = 0
+    code_end = 0
+    while i < n:
+        ch = raw[i]
+        if block_depth > 0:
+            if ch == "/" and i + 1 < n and raw[i + 1] == "-":
+                block_depth += 1
+                i += 2
+            elif ch == "-" and i + 1 < n and raw[i + 1] == "/":
+                block_depth -= 1
+                i += 2
+            else:
+                i += 1
+            continue
+        if in_string:
+            if ch == "\\" and i + 1 < n:
+                i += 2
+            elif ch == '"':
+                in_string = False
+                i += 1
+            else:
+                i += 1
+            continue
+
+        if ch == "/" and i + 1 < n and raw[i + 1] == "-":
+            block_depth += 1
+            i += 2
+            continue
+        if ch == "-" and i + 1 < n and raw[i + 1] == "-":
+            break
+        if ch == '"':
+            in_string = True
+            i += 1
+            continue
+        if ch == "'" and i + 2 < n:
+            prev_is_id = i > 0 and (raw[i - 1].isalnum() or raw[i - 1] in "_'»")
+            if not prev_is_id:
+                if raw[i + 1] == "\\":
+                    end_q = raw.find("'", i + 3)
+                    if end_q != -1 and end_q - i <= 10:
+                        i = end_q + 1
+                        continue
+                elif raw[i + 2] == "'" and raw[i + 1] != "'":
+                    i += 3
+                    continue
+        code_end = i + 1
+        i += 1
+    return raw[:code_end], block_depth, in_string
+
+
 def _resolve_namespaces(file_path: Path, line_numbers: set[int]) -> dict[int, str]:
     """Return the enclosing namespace prefix for each 1-indexed *line_number*."""
     if not line_numbers:
         return {}
-    try:
-        lines = file_path.read_text(encoding="utf-8").splitlines()
-    except (OSError, UnicodeDecodeError):
-        return {}
 
+    max_line = max(line_numbers)
     scope_stack: list[str | None] = []  # None = section/mutual (not part of FQN)
     result: dict[int, str] = {}
+    block_depth = 0
+    in_string = False
 
-    for i, raw in enumerate(lines[: max(line_numbers)], 1):
-        stripped = raw.strip()
-        if m := re.match(r"^namespace\s+([\w.']+)", stripped):
-            scope_stack.append(m.group(1))
-        elif re.match(r"^(?:section|mutual)\b", stripped):
-            scope_stack.append(None)
-        elif re.match(r"^end\b", stripped):
-            if scope_stack:
-                scope_stack.pop()
+    try:
+        with file_path.open(encoding="utf-8") as fh:
+            for i, raw in enumerate(fh, 1):
+                if (
+                    block_depth == 0
+                    and not in_string
+                    and "-" not in raw
+                    and '"' not in raw
+                ):
+                    code = raw
+                else:
+                    code, block_depth, in_string = _scan_lean_line_state(
+                        raw, block_depth, in_string
+                    )
 
-        if i in line_numbers:
-            result[i] = ".".join(s for s in scope_stack if s is not None)
+                if block_depth == 0 and code:
+                    stripped = code.lstrip()
+                    if stripped:
+                        first = stripped[0]
+                        if first == "n":
+                            if m := _NS_OPEN_RE.match(stripped):
+                                scope_stack.append(m.group(1))
+                            elif (
+                                "section" in stripped or "mutual" in stripped
+                            ) and _SECTION_OR_MUTUAL_RE.match(stripped):
+                                scope_stack.append(None)
+                        elif first == "e":
+                            if _END_RE.match(stripped) and scope_stack:
+                                scope_stack.pop()
+                        elif first in "smpu" or (
+                            first == "l" and "section" in stripped
+                        ):
+                            if (
+                                "section" in stripped or "mutual" in stripped
+                            ) and _SECTION_OR_MUTUAL_RE.match(stripped):
+                                scope_stack.append(None)
+
+                if i in line_numbers:
+                    result[i] = ".".join(s for s in scope_stack if s is not None)
+                    if i == max_line:
+                        break
+    except (OSError, UnicodeDecodeError):
+        return {}
 
     return result
 
@@ -473,6 +581,7 @@ def workspace_symbol_matches(
     """
     wanted = query.strip().removeprefix("_root_.")
     matches: list[dict[str, str]] = []
+    display_cache: dict[str, str | None] = {}
     for symbol in symbols:
         name = symbol.get("name")
         if not isinstance(name, str) or not name:
@@ -488,13 +597,20 @@ def workspace_symbol_matches(
         if not isinstance(path, str) or not path:
             continue
 
-        local_path = Path(path)
-        if not local_path.is_absolute():
-            local_path = policy.project_root / local_path
-        try:
-            display_path = policy.display_path(local_path)
-        except ValueError:
-            continue
+        if path in display_cache:
+            display_path = display_cache[path]
+            if display_path is None:
+                continue
+        else:
+            local_path = Path(path)
+            if not local_path.is_absolute():
+                local_path = policy.project_root / local_path
+            try:
+                display_path = policy.display_path(local_path)
+            except ValueError:
+                display_cache[path] = None
+                continue
+            display_cache[path] = display_path
 
         matches.append({"name": name, "kind": INDEX_MATCH_KIND, "file": display_path})
 
@@ -517,16 +633,25 @@ def merge_local_search_matches(
     ``sum_range_succ`` puts the generated ``Finset.sum_range_succ`` ahead of
     ``Finset.sum_range_succ_mul_sum_range_succ``.
     """
+    if limit <= 0:
+        return []
     merged: list[dict[str, str]] = list(source_matches)
     seen_names = {match["name"] for match in merged}
     for match in index_matches:
-        if match["name"] in seen_names:
+        name = match["name"]
+        if name in seen_names:
             continue
-        seen_names.add(match["name"])
+        seen_names.add(name)
         merged.append(match)
 
     normalized_query = query.casefold()
-    merged.sort(key=lambda match: _local_search_sort_key(match, normalized_query))
+
+    def sort_key(match: dict[str, str]) -> tuple[int, int, int, str, str]:
+        return _local_search_sort_key(match, normalized_query)
+
+    if limit * 4 < len(merged):
+        return heapq.nsmallest(limit, merged, key=sort_key)
+    merged.sort(key=sort_key)
     return merged[:limit]
 
 
