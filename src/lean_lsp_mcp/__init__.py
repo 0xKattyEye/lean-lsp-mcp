@@ -95,6 +95,20 @@ def main():
         help=("Path to a Lean project root or to a file/dir inside it."),
     )
     parser.add_argument(
+        "--allow-path",
+        action="append",
+        default=None,
+        help=(
+            "Allow an additional directory outside the project root "
+            "(repeatable; relative paths resolve from the project root)."
+        ),
+    )
+    parser.add_argument(
+        "--allow-lake-src-dirs",
+        action="store_true",
+        help="Allow Lake srcDir directories declared in the project lakefile.",
+    )
+    parser.add_argument(
         "--disable-tools",
         type=str,
         help="Comma-separated tool names to disable (e.g. lean_run_code,lean_build).",
@@ -138,6 +152,10 @@ def main():
         if project_path is None:
             parser.error(f"No lean-toolchain found for: {args.lean_project_path}")
         os.environ[config.PROJECT_PATH_ENV] = str(project_path)
+    if args.allow_path:
+        os.environ[config.ALLOWED_PATHS_ENV] = os.pathsep.join(args.allow_path)
+    if args.allow_lake_src_dirs:
+        os.environ[config.ALLOW_LAKE_SRC_DIRS_ENV] = "true"
     if args.disable_tools:
         os.environ[config.DISABLED_TOOLS_ENV] = args.disable_tools
     if args.tool_descriptions:

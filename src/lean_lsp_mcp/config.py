@@ -20,6 +20,8 @@ ACTIVE_TRANSPORT_ENV = "LEAN_LSP_MCP_ACTIVE_TRANSPORT"
 MAX_OPEN_FILES_ENV = "LEAN_LSP_MAX_OPEN_FILES"
 TEST_MODE_ENV = "LEAN_LSP_TEST_MODE"
 PROJECT_PATH_ENV = "LEAN_PROJECT_PATH"
+ALLOWED_PATHS_ENV = "LEAN_ALLOWED_PATHS"
+ALLOW_LAKE_SRC_DIRS_ENV = "LEAN_ALLOW_LAKE_SRC_DIRS"
 AUTH_TOKEN_ENV = "LEAN_LSP_MCP_TOKEN"
 BUILD_CONCURRENCY_ENV = "LEAN_BUILD_CONCURRENCY"
 LOG_FILE_CONFIG_ENV = "LEAN_LOG_FILE_CONFIG"
@@ -53,6 +55,18 @@ def active_transport() -> str:
 
 def project_path() -> str:
     return os.environ.get(PROJECT_PATH_ENV, "").strip()
+
+
+def allowed_paths() -> list[str]:
+    """Additional directories explicitly allowed outside the project root
+    (``os.pathsep``-separated; relative entries resolve from the project root)."""
+    raw = os.environ.get(ALLOWED_PATHS_ENV, "")
+    return [part.strip() for part in raw.split(os.pathsep) if part.strip()]
+
+
+def allow_lake_src_dirs() -> bool:
+    """Whether declared Lake ``srcDir`` directories outside the project root are allowed."""
+    return os.environ.get(ALLOW_LAKE_SRC_DIRS_ENV, "").strip().lower() in _TRUTHY
 
 
 def auth_token() -> str | None:
