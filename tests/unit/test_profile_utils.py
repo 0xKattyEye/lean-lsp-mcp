@@ -703,3 +703,85 @@ class TestRunLeanProfileCleanup:
         assert output == "[Elab.command] [0.005] done\n"
         assert killed == [(_FakeProc.pid, 9)]
         assert not proc.killed
+
+
+class TestIndexedLineMatchingAndScan:
+    def test_indexed_matcher_preserves_exact_first_match_order_and_bullet_fallback(
+        self,
+    ):
+        from lean_lsp_mcp.profile_utils import _ProofLineMatcher
+
+        long_tactic = "simp only [alpha, beta, gamma, delta, epsilon, zeta]"
+        proof_items = [
+            (
+                2,
+                long_tactic,
+                True,
+            ),  # bullet line whose content can still match non-bullet
+            (3, "simp", False),
+            (4, long_tactic, False),
+            (5, "simp [a]", False),
+        ]
+
+        matcher = _ProofLineMatcher(proof_items)
+        used: set[int] = set()
+
+        # Non-bullet trace matching item 0 (bullet line, earlier index) picks
+        # line 2, then "simp" (line 3) beats line 4 because "simp" is a prefix
+        # of long_tactic, matching _match_line semantics at every step.
+        for tactic, is_bullet in [
+            (long_tactic, False),
+            (long_tactic, False),
+            ("simp [a]", False),
+            ("simp [a]", False),
+            ("", False),
+            ("", True),
+        ]:
+            expected = profile_utils._match_line(tactic, is_bullet, proof_items, used)
+            assert matcher.match(tactic, is_bullet, used) == expected
+            if expected is not None:
+                used.add(expected)
+
+    def test_scan_profile_output_filters_unrelated_theorems_and_keeps_totals(self):
+        output = (
+            "[Elab.definition.value] [0.500] \u2705\ufe0f other_thm\n"
+            "  [Elab.step] [0.400] \u2705\ufe0f ring\n"
+            "[Elab.definition.value] [0.100] \u2705\ufe0f target_thm\n"
+            "  [Elab.step] [0.080] \u2705\ufe0f simp\n"
+            "[Elab.async] [0.120] \u2705\ufe0f elaborating proof of Foo.target_thm\n"
+            "T.lean:3:0: error: unexpected token\n"
+            "cumulative profiling times:\n"
+            "        simp 80ms\n"
+            "        import 2.5s\n"
+        )
+        errors, traces, cumulative, async_total = profile_utils._scan_profile_output(
+            output, theorem_name="target_thm"
+        )
+        assert errors == ["T.lean:3:0: error: unexpected token"]
+        assert traces == [
+            (0, "Elab.definition.value", 100.0, "\u2705\ufe0f target_thm"),
+            (1, "Elab.step", 80.0, "\u2705\ufe0f simp"),
+        ]
+        assert async_total == 120.0
+        assert cumulative == {"simp": 80.0, "import": 2500.0}
+
+    def test_large_proof_line_matching_stays_fast(self):
+        import time
+
+        n_lines = 1000
+        proof_items = [
+            (i + 2, f"simp only [lem_{i}, Nat.add_zero, h_{i}]", False)
+            for i in range(n_lines)
+        ]
+        traces = [(0, "Elab.definition.value", 2000.0, f"{OK} Foo.big_thm")]
+        for _ in range(10):
+            for _, content, _ in proof_items:
+                traces.append((1, "Elab.step", 1.5, f"{OK} {content}"))
+
+        started = time.perf_counter()
+        line_times, total = _extract_line_times(traces, "big_thm", proof_items)
+        elapsed = time.perf_counter() - started
+
+        assert total == 2000.0
+        assert len(line_times) == n_lines
+        assert elapsed < 0.5, f"_extract_line_times took {elapsed:.2f}s"

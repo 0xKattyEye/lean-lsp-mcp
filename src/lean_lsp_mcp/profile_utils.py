@@ -12,6 +12,7 @@ from lean_lsp_mcp.models import LineProfile, ProofProfileResult
 from lean_lsp_mcp.outline_utils import _strip_line_comment
 
 _TRACE_RE = re.compile(r"^(\s*)\[([^\]]+)\]\s+\[([\d.]+)\]\s+(.+)$")
+_ERROR_LINE_RE = re.compile(r"(?:^|: )error[(:]")
 # Every trace message is prefixed with the status of the traced action: Lean's
 # `TraceResult.toEmoji` renders success as U+2705, failure as U+274C and error
 # as U+1F4A5, each followed by the variation selector U+FE0F. The prefix has to
@@ -218,22 +219,96 @@ def _extract_theorem_source(lines: list[str], target_line: int) -> tuple[str, st
     return "\n".join(source) + "\n", name, len(context) + decl - start + 1
 
 
+def _scan_profile_output(
+    output: str,
+    *,
+    theorem_name: str | None = None,
+) -> tuple[
+    list[str],
+    list[tuple[int, str, float, str]],
+    dict[str, float],
+    float,
+]:
+    """Single-pass scan of ``lean --profile`` output.
+
+    When *theorem_name* is provided, only traces inside the target theorem's
+    ``Elab.definition.value`` block are materialized (while still recording
+    ``Elab.async`` total timings and ``cumulative`` profiling times), avoiding
+    allocating thousands of trace tuples for unrelated declarations and nested
+    sub-steps.
+    """
+    errors: list[str] = []
+    traces: list[tuple[int, str, float, str]] = []
+    cumulative: dict[str, float] = {}
+    in_cumulative = False
+    name_re = (
+        re.compile(rf"(?<!{_NAME_CHAR}){re.escape(theorem_name)}(?!{_NAME_CHAR})")
+        if theorem_name is not None
+        else None
+    )
+    in_value = False
+    done = False
+    value_depth = 0
+    async_total = 0.0
+
+    trace_match = _TRACE_RE.match
+    cum_match = _CUMULATIVE_RE.match
+    err_search = _ERROR_LINE_RE.search
+
+    for line in output.splitlines():
+        if "error" in line and err_search(line):
+            errors.append(line.strip())
+        if not in_cumulative:
+            if "[" in line and (m := trace_match(line)):
+                indent, cls, time_s, msg = m.groups()
+                depth = len(indent) // 2
+                ms = float(time_s) * 1000
+                if name_re is None:
+                    traces.append((depth, cls, ms, msg))
+                elif done:
+                    if (
+                        cls == "Elab.async"
+                        and "proof of" in msg
+                        and name_re.search(msg)
+                    ):
+                        if ms > async_total:
+                            async_total = ms
+                elif in_value:
+                    if depth <= value_depth:
+                        in_value = False
+                        done = True
+                        if (
+                            cls == "Elab.async"
+                            and "proof of" in msg
+                            and name_re.search(msg)
+                        ):
+                            if ms > async_total:
+                                async_total = ms
+                    elif cls == "Elab.definition.value" and name_re.search(msg):
+                        traces.append((depth, cls, ms, msg))
+                    elif cls == "Elab.step":
+                        traces.append((depth, cls, ms, msg))
+                elif cls == "Elab.definition.value" and name_re.search(msg):
+                    in_value = True
+                    value_depth = depth
+                    traces.append((depth, cls, ms, msg))
+                elif cls == "Elab.async" and "proof of" in msg and name_re.search(msg):
+                    if ms > async_total:
+                        async_total = ms
+            elif "cumulative profiling times:" in line:
+                in_cumulative = True
+        elif m := cum_match(line):
+            cat, val, unit = m.groups()
+            cumulative[cat] = float(val) * (1000 if unit == "s" else 1)
+
+    return errors, traces, cumulative, async_total
+
+
 def _parse_output(
     output: str,
 ) -> tuple[list[tuple[int, str, float, str]], dict[str, float]]:
     """Parse trace output into (traces, cumulative). Traces are (depth, cls, ms, msg)."""
-    traces, cumulative, in_cumulative = [], {}, False
-
-    for line in output.splitlines():
-        if "cumulative profiling times:" in line:
-            in_cumulative = True
-        elif in_cumulative and (m := _CUMULATIVE_RE.match(line)):
-            cat, val, unit = m.groups()
-            cumulative[cat] = float(val) * (1000 if unit == "s" else 1)
-        elif not in_cumulative and (m := _TRACE_RE.match(line)):
-            indent, cls, time_s, msg = m.groups()
-            traces.append((len(indent) // 2, cls, float(time_s) * 1000, msg))
-
+    _, traces, cumulative, _ = _scan_profile_output(output)
     return traces, cumulative
 
 
@@ -268,6 +343,174 @@ def _match_line(
     return None
 
 
+def _first_unused(
+    bucket: list[tuple[int, int]], used: set[int]
+) -> tuple[int, int] | None:
+    """Return the first ``(item_idx, line_no)`` not in *used*, trimming used entries in place."""
+    idx = 0
+    n = len(bucket)
+    while idx < n and bucket[idx][1] in used:
+        idx += 1
+    if idx:
+        del bucket[:idx]
+    return bucket[0] if bucket else None
+
+
+class _ProofLineMatcher:
+    """Indexed matcher preserving exact ``_match_line`` semantics in O(1) amortized lookups.
+
+    For non-empty ``content`` and ``tactic``:
+      - Exact/prefix-25 hits are checked first in a single dict lookup (the common
+        case where the trace tactic matches the source tactic line verbatim).
+      - Remaining ``tactic.startswith(content)`` candidates (``len(content) < 25``)
+        are checked only for the distinct lengths present in ``proof_items``.
+      - ``content.startswith(tactic[:25])`` matches via ``_prefix_by_len[len(tactic)]``
+        when ``len(tactic) < 25`` or ``_prefix_25`` when ``len(tactic) >= 25``.
+    Ties are broken by original ``proof_items`` order, matching ``_match_line`` exactly.
+    """
+
+    def __init__(self, items: list[tuple[int, str, bool]]) -> None:
+        self._bullet_lines: list[int] = []
+        self._bullet_pos = 0
+        self._non_empty_non_bullet: list[int] = []
+        self._first_non_bullet_pos = 0
+        # Maps exact content (len <= 25) or content[:25] (len > 25) -> bucket of (item_idx, ln).
+        # For len < 25, exact content implies content.startswith(tactic[:25]) whenever
+        # tactic.startswith(content) is true, so one dict covers both conditions.
+        self._by_prefix25: dict[str, list[tuple[int, int]]] = {}
+        # Maps length k (1..24) -> {content[:k]: [entries with len(content) >= k]}.
+        self._prefix_by_len: dict[int, dict[str, list[tuple[int, int]]]] = {}
+        # Maps length k (1..24) -> {content: [entries with len(content) == k]}.
+        self._exact_by_len: dict[int, dict[str, list[tuple[int, int]]]] = {}
+
+        for item_idx, (ln, content, is_bullet) in enumerate(items):
+            if is_bullet:
+                self._bullet_lines.append(ln)
+            if not content:
+                continue
+            self._non_empty_non_bullet.append(ln)
+            entry = (item_idx, ln)
+            content_len = len(content)
+            key25 = content if content_len <= 25 else content[:25]
+            bucket25 = self._by_prefix25.get(key25)
+            if bucket25 is None:
+                self._by_prefix25[key25] = [entry]
+            else:
+                bucket25.append(entry)
+
+            if content_len <= 24:
+                by_exact = self._exact_by_len.get(content_len)
+                if by_exact is None:
+                    by_exact = {}
+                    self._exact_by_len[content_len] = by_exact
+                exact_bucket = by_exact.get(content)
+                if exact_bucket is None:
+                    by_exact[content] = [entry]
+                else:
+                    exact_bucket.append(entry)
+
+            for k in range(1, min(25, content_len)):
+                by_prefix = self._prefix_by_len.get(k)
+                if by_prefix is None:
+                    by_prefix = {}
+                    self._prefix_by_len[k] = by_prefix
+                key = content[:k]
+                bucket = by_prefix.get(key)
+                if bucket is None:
+                    by_prefix[key] = [entry]
+                else:
+                    bucket.append(entry)
+
+    def match(self, tactic: str, is_bullet: bool, used: set[int]) -> int | None:
+        if is_bullet:
+            bullets = self._bullet_lines
+            pos = self._bullet_pos
+            n = len(bullets)
+            while pos < n and bullets[pos] in used:
+                pos += 1
+            self._bullet_pos = pos
+            return bullets[pos] if pos < n else None
+
+        if not tactic:
+            lines = self._non_empty_non_bullet
+            pos = self._first_non_bullet_pos
+            n = len(lines)
+            while pos < n and lines[pos] in used:
+                pos += 1
+            self._first_non_bullet_pos = pos
+            return lines[pos] if pos < n else None
+
+        best_idx: int | None = None
+        best_ln: int | None = None
+
+        tactic_len = len(tactic)
+        key = tactic if tactic_len <= 25 else tactic[:25]
+        bucket = self._by_prefix25.get(key)
+        if bucket:
+            cand = _first_unused(bucket, used)
+            if cand is not None:
+                best_idx, best_ln = cand
+                if best_idx == 0:
+                    return best_ln
+
+        if tactic_len < 25:
+            by_prefix = self._prefix_by_len.get(tactic_len)
+            if by_prefix:
+                p_bucket = by_prefix.get(tactic)
+                if p_bucket:
+                    cand = _first_unused(p_bucket, used)
+                    if cand is not None and (best_idx is None or cand[0] < best_idx):
+                        best_idx, best_ln = cand
+                        if best_idx == 0:
+                            return best_ln
+
+        if self._exact_by_len:
+            limit = 25 if tactic_len >= 25 else tactic_len
+            for k, by_exact in self._exact_by_len.items():
+                if k > limit:
+                    continue
+                exact_bucket = by_exact.get(tactic[:k])
+                if exact_bucket:
+                    cand = _first_unused(exact_bucket, used)
+                    if cand is not None and (best_idx is None or cand[0] < best_idx):
+                        best_idx, best_ln = cand
+                        if best_idx == 0:
+                            return best_ln
+
+        return best_ln
+
+
+_OK_PREFIX = "\u2705\ufe0f "
+_FAIL_PREFIX = "\u274c\ufe0f "
+_ERROR_PREFIX = "\U0001f4a5\ufe0f "
+
+
+def _strip_trace_status(msg: str) -> str:
+    """Strip leading status emoji + optional variation selector from first line of *msg*."""
+    if msg.startswith(_OK_PREFIX):
+        rest = msg[3:]
+        nl = rest.find("\n")
+        return (rest if nl == -1 else rest[:nl]).strip()
+    if msg.startswith(_FAIL_PREFIX):
+        rest = msg[3:]
+        nl = rest.find("\n")
+        return (rest if nl == -1 else rest[:nl]).strip()
+    if msg.startswith(_ERROR_PREFIX):
+        rest = msg[3:]
+        nl = rest.find("\n")
+        return (rest if nl == -1 else rest[:nl]).strip()
+    nl = msg.find("\n")
+    head = (msg if nl == -1 else msg[:nl]).strip()
+    if head:
+        first = head[0]
+        if first == "\u2705" or first == "\u274c" or first == "\U0001f4a5":
+            head = head[1:]
+            if head.startswith("\ufe0f"):
+                head = head[1:]
+            head = head.lstrip()
+    return head
+
+
 def _extract_line_times(
     traces: list[tuple[int, str, float, str]],
     name: str,
@@ -279,6 +522,9 @@ def _extract_line_times(
     # Traces show the full name (`Foo.bar'`); `\b` would not end it after `'`.
     name_re = re.compile(rf"(?<!{_NAME_CHAR}){re.escape(name)}(?!{_NAME_CHAR})")
     used: set[int] = set()
+    matcher = _ProofLineMatcher(proof_items)
+    match_line = matcher.match
+    ok_prefix = _OK_PREFIX
 
     for depth, cls, ms, msg in traces:
         if cls == "Elab.definition.value" and name_re.search(msg):
@@ -289,7 +535,12 @@ def _extract_line_times(
             if depth <= value_depth:
                 break
             if cls == "Elab.step":
-                head = _TRACE_STATUS_RE.sub("", msg.split("\n")[0].strip(), count=1)
+                if msg.startswith(ok_prefix):
+                    rest = msg[3:]
+                    nl = rest.find("\n")
+                    head = (rest if nl == -1 else rest[:nl]).strip()
+                else:
+                    head = _strip_trace_status(msg)
                 # A step whose message is only the status prefix carries no
                 # tactic: those are the wrappers Lean emits around a tactic
                 # block. Skipping them before the depth is fixed is what lets
@@ -300,7 +551,7 @@ def _extract_line_times(
                     tactic_depth = tactic_depth or depth
                     if depth == tactic_depth:
                         tactic = head.lstrip("·*- \t")
-                        if ln := _match_line(tactic, not tactic, proof_items, used):
+                        if ln := match_line(tactic, not tactic, used):
                             line_times[ln] += ms
                             used.add(ln)
 
@@ -409,11 +660,9 @@ async def profile_theorem(
     # snippet as a valid result.
     # Lean error lines: `file:line:col: error: msg` or (>= 4.30 named
     # classes) `file:line:col: error(lean.unknownIdentifier): msg`.
-    errors = [
-        line.strip()
-        for line in output.splitlines()
-        if re.search(r"(^|: )error[(:]", line)
-    ]
+    errors, traces, cumulative, async_total = _scan_profile_output(
+        output, theorem_name=name
+    )
     if errors:
         # A snippet that does not parse was cut wrongly, uses notation or
         # syntax declared elsewhere in the file, or comes from a file that does
@@ -432,8 +681,8 @@ async def profile_theorem(
             "included): " + " | ".join(errors[:5])
         )
 
-    traces, cumulative = _parse_output(output)
     line_times, total = _extract_line_times(traces, name, proof_items)
+    total = max(total, async_total)
 
     top_lines = sorted(
         [(ln, ms) for ln, ms in line_times.items() if ms >= total * 0.01],
